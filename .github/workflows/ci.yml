@@ -154,7 +154,9 @@ jobs:
     name: Business backend · scans, lint & tests
     needs: changes
     if: needs.changes.outputs.business-backend == 'true'
-    runs-on: ubuntu-latest
+    # Pinned: ruby/setup-ruby has no build of Ruby 3.4.4 (.ruby-version) for 26.04,
+    # which is what `ubuntu-latest` now resolves to.
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: business-backend
