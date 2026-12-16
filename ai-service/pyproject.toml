@@ -41,6 +41,11 @@ dependencies = [
     "slowapi>=0.1.9",
     # Session 10 — cross-encoder reranking (recall-then-rerank). Pulls torch.
     "sentence-transformers>=3.0",
+    # CPU-only en Linux (ver el final del fichero). Son dependencias directas
+    # porque uv solo aplica los índices alternativos a lo que se declara aquí;
+    # torchvision llega vía unstructured -> timm y tiene que ir emparejado con torch.
+    "torch==2.10.0",
+    "torchvision==0.25.0",
     # Session 6 — data-driven AI
     "pandas>=2.2",
     "pandera>=0.20",
@@ -79,3 +84,18 @@ target-version = "py311"
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+
+# El servidor no tiene GPU. El torch de PyPI para Linux x86_64 arrastra todo CUDA
+# (varios GB); este índice sirve el build de CPU. macOS sigue usando PyPI.
+[tool.uv]
+# openai-whisper pide triton (compilador de kernels de GPU) por su cuenta.
+override-dependencies = ["triton ; sys_platform == 'never'"]
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+torchvision = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
