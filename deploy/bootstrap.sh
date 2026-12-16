@@ -13,7 +13,7 @@
 #
 # Target: Ubuntu 24.04 LTS on t3.medium (4 GB RAM, >= 30 GB EBS).
 #
-# Why >= 30 GB: the images alone are ~7.4 GB (the AI service is ~4.9 GB — torch
+# Why >= 30 GB: the images alone are ~5 GB (the AI service is ~3.7 GB — torch
 # arrives via sentence-transformers), plus the pgvector volume, plus Docker's
 # build cache. The default 8 GB root volume fills during the first `pull`.
 

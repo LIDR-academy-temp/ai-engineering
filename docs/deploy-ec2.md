@@ -64,7 +64,7 @@ Lo que hay que tener **antes** de empezar:
 | Requisito | Valor | Por qué |
 |---|---|---|
 | Instancia | Ubuntu 24.04 LTS, **t3.medium** (4 GB) | Los 5 servicios + el proxy no caben cómodamente en 2 GB |
-| Disco | **≥ 30 GB** de EBS | Solo las imágenes son ~7,4 GB (el servicio IA son ~4,9 GB por torch). Los 8 GB por defecto se llenan en el primer `pull` |
+| Disco | **≥ 30 GB** de EBS | Solo las imágenes son ~5 GB (el servicio IA son ~3,7 GB por torch). Los 8 GB por defecto se llenan en el primer `pull` |
 | IP elástica | asociada | Sin ella la IP cambia en cada parada y el DNS deja de apuntar |
 | **Dominio propio** | registro `A` → IP elástica, **ya propagado** | Let's Encrypt **no emite certificados para `*.amazonaws.com`**. Sin dominio no hay HTTPS |
 | Security group | entrante: 22, 80, 443 | Nada más |
@@ -147,7 +147,7 @@ VECTOR_DB_NAME=estimator
 ## 2 bis. Obtener el certificado antes de desplegar (recomendado)
 
 El flujo normal emite el certificado cuando arranca el stack completo. Pero eso **encadena dos cosas
-independientes**: si el DNS no está bien, te enteras *después* de descargar 7,4 GB de imágenes.
+independientes**: si el DNS no está bien, te enteras *después* de descargar 5 GB de imágenes.
 
 Levantando **solo Caddy** con un fichero mínimo se valida DNS + puerto 80 + flujo ACME en dos
 minutos, y el certificado queda guardado para el despliegue real. Muy recomendable antes de una
@@ -230,7 +230,7 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
 > volver a pagar los embeddings. Fijarlo hace que la identidad del volumen no
 > dependa de dónde esté el repositorio.
 
-La primera vez tarda: descarga ~7,4 GB y Caddy pide el certificado.
+La primera vez tarda: descarga ~5 GB y Caddy pide el certificado.
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.prod.yml logs -f caddy

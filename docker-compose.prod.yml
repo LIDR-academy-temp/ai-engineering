@@ -24,7 +24,7 @@
 #
 # Diferencias con el compose local, y por qué:
 #   · `image:` en vez de `build:` — la instancia NO compila. La imagen del
-#     servicio IA son ~4,9 GB (torch); construirla en una t3.medium es lento y
+#     servicio IA son ~3,7 GB (torch); construirla en una t3.medium es lento y
 #     se queda sin memoria. La construye CI y aquí solo se descarga.
 #   · Rails en producción de verdad: SECRET_KEY_BASE, DATABASE_URL y
 #     RAILS_ALLOWED_HOSTS.

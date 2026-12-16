@@ -261,7 +261,7 @@ jobs:
   # what makes a rollback possible: going back is pointing at another tag, not
   # rebuilding anything.
   #
-  # The EC2 instance never builds. The AI service image is ~4.9 GB (torch, via
+  # The EC2 instance never builds. The AI service image is ~3.7 GB (torch, via
   # sentence-transformers); building it on a t3.medium is slow and runs out of
   # memory. CI builds once, the instance pulls.
   build:
@@ -293,7 +293,7 @@ jobs:
 
       # Declarar EN VOZ ALTA a qué registro se va a escribir, y hacerlo ANTES de
       # construir nada. Sin esto el fallo de namespace o de credenciales aparece
-      # al final, después de 15 minutos construyendo una imagen de 4,9 GB.
+      # al final, después de 15 minutos construyendo una imagen de 3,7 GB.
       #
       # Imprime BOOLEANOS, nunca valores: que un secreto esté definido o no es
       # información inocua; su contenido no.
@@ -419,7 +419,7 @@ jobs:
           host: ${{ secrets.EC2_HOST }}
           username: ${{ secrets.EC2_USER }}
           key: ${{ secrets.EC2_SSH_KEY }}
-          # Pulling ~7.4 GB on a cold instance takes minutes.
+          # Pulling ~5 GB on a cold instance takes minutes.
           command_timeout: 20m
           script: |
             set -euo pipefail
@@ -439,7 +439,7 @@ jobs:
             docker compose -f docker-compose.yml -f docker-compose.prod.yml pull --quiet
             docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --remove-orphans
 
-            # A 30 GB volume fills fast when every deploy leaves a 4.9 GB image
+            # A 30 GB volume fills fast when every deploy leaves a 3.7 GB image
             # behind. Running out of disk takes the databases down with it.
             docker image prune -af --filter "until=168h"
 
