@@ -17,6 +17,7 @@ from app.schemas.estimation import (
 )
 from app.services.evaluation import evaluate_estimation_structure
 from app.services.llm_service import (
+    DEFAULT_NUM_EXAMPLES,
     GenerationOptions,
     LLMServiceError,
     build_system_prompt,
@@ -28,21 +29,19 @@ log = structlog.get_logger()
 
 router = APIRouter(prefix="/api/v1", tags=["estimations"])
 
-STREAM_NUM_EXAMPLES = 3
-
 
 @router.get("/context", response_model=ContextResponse)
 async def get_context() -> ContextResponse:
     """Return the system prompt and CAG examples that POST /estimate/stream uses."""
     return ContextResponse(
-        system_prompt=build_system_prompt(num_examples=STREAM_NUM_EXAMPLES),
+        system_prompt=build_system_prompt(),
         examples=[
             ContextExample(
                 title=ex.title,
                 meeting_summary=ex.meeting_summary,
                 estimation=ex.estimation_markdown,
             )
-            for ex in select_examples(STREAM_NUM_EXAMPLES)
+            for ex in select_examples(DEFAULT_NUM_EXAMPLES)
         ],
     )
 
@@ -82,6 +81,8 @@ async def create_estimation_stream(
 ) -> EventSourceResponse:
     """Stream a software estimation token by token via Server-Sent Events.
 
+    Public entry point for external clients; the Streamlit UI calls the wrapper directly.
+
     The streaming path is intentionally simpler than POST /estimate: it skips
     two-phase preprocessing and structural validation, since both fight the UX
     benefit of streaming (intermediate phase 1 tokens would leak; validation
@@ -90,7 +91,7 @@ async def create_estimation_stream(
     Events: ``token`` (text), then ``metrics`` (JSON: model, provider, usage,
     latency_ms, cache_hit) and ``done``; or ``error`` if the call fails.
     """
-    system_prompt = build_system_prompt(num_examples=STREAM_NUM_EXAMPLES)
+    system_prompt = build_system_prompt()
 
     async def event_generator() -> AsyncIterator[dict]:
         loop = asyncio.get_running_loop()
@@ -128,7 +129,8 @@ async def create_estimation_stream(
                 }
                 yield {"event": "metrics", "data": json.dumps(metrics)}
             yield {"event": "done", "data": "[DONE]"}
-        except Exception as exc:  # noqa: BLE001
-            yield {"event": "error", "data": str(exc)}
+        except Exception:  # noqa: BLE001
+            # Details stay in the server log: provider errors may expose internals.
+            yield {"event": "error", "data": "The estimation could not be completed."}
 
     return EventSourceResponse(event_generator())

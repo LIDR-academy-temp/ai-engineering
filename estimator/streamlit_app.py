@@ -1,91 +1,64 @@
 """Streamlit chat UI for the estimator.
 
-Streamlit acts as an HTTP client of the FastAPI service: it POSTs to
-``/api/v1/estimate/stream`` and renders the SSE chunks live with
-``st.write_stream``. The endpoint URL is read from ``ESTIMATOR_API_BASE_URL``
-(loaded from the same ``.env`` as the API), so the same UI works against a
-local uvicorn or against docker-compose.
+Streamlit calls the LLM wrapper directly, in its own process: the wrapper checks the
+Redis cache and, on a miss, calls the LLM with ``stream=True``. The chunks are rendered
+live with ``st.write_stream``. FastAPI is not needed to use this UI; other clients
+consume the same wrapper through ``POST /api/v1/estimate/stream`` (SSE).
 
-The sidebar shows what the model is working with: the active system prompt and
-the CAG examples (``GET /api/v1/context``) plus the metrics of the last call
-(``metrics`` SSE event).
+The sidebar shows what the model is working with: the active system prompt, the CAG
+examples and the metrics of the last call.
 """
 
 from __future__ import annotations
 
-import json
-import os
 from collections.abc import Iterator
 
-import httpx
 import streamlit as st
-from dotenv import load_dotenv
 
-load_dotenv()
-
-API_BASE_URL = os.getenv("ESTIMATOR_API_BASE_URL", "http://localhost:8000")
-STREAM_ENDPOINT = f"{API_BASE_URL.rstrip('/')}/api/v1/estimate/stream"
-CONTEXT_ENDPOINT = f"{API_BASE_URL.rstrip('/')}/api/v1/context"
+from app.config import get_settings
+from app.context.examples import select_examples
+from app.dependencies import get_llm_wrapper
+from app.schemas.estimation import MIN_TRANSCRIPTION_LENGTH
+from app.services.llm_service import DEFAULT_NUM_EXAMPLES, build_system_prompt
 
 st.set_page_config(page_title="Software Estimator", page_icon="📊")
 st.title("Software Estimator")
-st.caption(
-    "Paste a meeting transcription. The answer streams token by token from the "
-    "FastAPI service over Server-Sent Events."
-)
+st.caption("Paste a meeting transcription. The answer streams token by token from the LLM.")
+
+try:
+    settings = get_settings()
+    wrapper = get_llm_wrapper()
+except ValueError as exc:  # missing API key or invalid settings
+    st.error("The estimator is not configured. Check the API keys and models in `.env`.")
+    st.code(str(exc), language="text")
+    st.stop()
+
+system_prompt = build_system_prompt()
 
 
 def stream_estimation(transcription: str) -> Iterator[str]:
-    """POST to the SSE endpoint and yield text chunks as they arrive.
-
-    Per the SSE spec, a single message with internal newlines is serialised as
-    multiple ``data:`` lines, and the client must join them with ``\\n`` to
-    reconstruct the original payload. A blank line terminates the message.
-
-    The ``metrics`` event is not text: it is stored in the session for the sidebar.
-    """
-    payload = {"transcription": transcription}
-    with httpx.stream(
-        "POST",
-        STREAM_ENDPOINT,
-        json=payload,
-        timeout=httpx.Timeout(120.0, connect=10.0),
-        headers={"Accept": "text/event-stream"},
-    ) as response:
-        response.raise_for_status()
-        current_event = "token"
-        data_lines: list[str] = []
-        for raw_line in response.iter_lines():
-            if raw_line == "":
-                if data_lines:
-                    payload_text = "\n".join(data_lines)
-                    data_lines = []
-                    if current_event == "token":
-                        yield payload_text
-                    elif current_event == "metrics":
-                        st.session_state.last_metrics = json.loads(payload_text)
-                    elif current_event == "error":
-                        yield f"\n\n[error] {payload_text}"
-                    elif current_event == "done":
-                        return
-                current_event = "token"
-                continue
-            if raw_line.startswith("event:"):
-                current_event = raw_line[6:].strip()
-            elif raw_line.startswith("data:"):
-                # The SSE spec defines exactly one space after `data:` as
-                # framing, not payload — preserve any further whitespace.
-                data_lines.append(
-                    raw_line[6:] if raw_line.startswith("data: ") else raw_line[5:]
-                )
+    """Yield the wrapper's chunks and keep the call metrics for the sidebar."""
+    st.session_state.last_metrics = yield from wrapper.complete_stream(
+        system_prompt=system_prompt,
+        user_message=transcription,
+    )
 
 
-@st.cache_data(ttl=60, show_spinner=False)
-def fetch_context() -> dict:
-    """Return the system prompt and CAG examples the API is using."""
-    response = httpx.get(CONTEXT_ENDPOINT, timeout=10.0)
-    response.raise_for_status()
-    return response.json()
+def answer(transcription: str) -> str:
+    """Render the assistant's answer and return the text to keep in the history."""
+    if len(transcription) < MIN_TRANSCRIPTION_LENGTH:
+        message = (
+            "The transcription is too short: "
+            f"paste at least {MIN_TRANSCRIPTION_LENGTH} characters."
+        )
+        st.error(message)
+        return message
+    try:
+        return st.write_stream(stream_estimation(transcription))
+    except Exception as exc:  # noqa: BLE001 — the wrapper already logs the details
+        message = f"The estimation failed ({type(exc).__name__}). See the terminal for details."
+        st.error(message)
+        return message
 
 
 if "messages" not in st.session_state:
@@ -102,26 +75,9 @@ if prompt := st.chat_input("Paste your meeting transcription here..."):
     with st.chat_message("user"):
         st.markdown(prompt)
 
+    st.session_state.last_metrics = None
     with st.chat_message("assistant"):
-        placeholder = st.empty()
-        full_response = ""
-        st.session_state.last_metrics = None
-        try:
-            for chunk in stream_estimation(prompt):
-                full_response += chunk
-                placeholder.markdown(full_response + "▍")
-            placeholder.markdown(full_response)
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code == 422:
-                full_response = "The transcription is too short: paste at least 50 characters."
-            else:
-                full_response = f"The estimator returned an error: {exc}"
-            placeholder.error(full_response)
-        except httpx.HTTPError as exc:
-            full_response = f"Could not reach the estimator at `{STREAM_ENDPOINT}`: {exc}"
-            placeholder.error(full_response)
-        response = full_response
-
+        response = answer(prompt)
     st.session_state.messages.append({"role": "assistant", "content": response})
 
 
@@ -139,26 +95,19 @@ with st.sidebar:
         st.caption("Send a transcription to see its metrics.")
 
     st.header("CAG context")
-    try:
-        context = fetch_context()
-    except httpx.HTTPError as exc:
-        st.warning(f"Could not load the context from the API: {exc}")
-    else:
-        with st.expander("System prompt (read-only)"):
-            st.code(context["system_prompt"], language="markdown", wrap_lines=True)
-        st.caption(f"{len(context['examples'])} reference estimations in the prompt")
-        for example in context["examples"]:
-            with st.expander(example["title"]):
-                st.markdown(f"**Meeting summary:** {example['meeting_summary']}")
-                st.markdown(example["estimation"])
+    with st.expander("System prompt (read-only)"):
+        st.code(system_prompt, language="markdown", wrap_lines=True)
+    examples = select_examples(DEFAULT_NUM_EXAMPLES)
+    st.caption(f"{len(examples)} reference estimations in the prompt")
+    for example in examples:
+        with st.expander(example.title):
+            st.markdown(f"**Meeting summary:** {example.meeting_summary}")
+            st.markdown(example.estimation_markdown)
 
     st.header("Service")
-    st.code(STREAM_ENDPOINT, language="text")
-    primary = os.getenv("PRIMARY_MODEL", "gpt-4o-mini")
-    fallback = os.getenv("FALLBACK_MODEL", "claude-haiku-4-5-20251001")
-    st.markdown(f"**Primary model:** `{primary}`")
-    st.markdown(f"**Fallback model:** `{fallback}`")
-    st.markdown(f"**Cache TTL:** `{os.getenv('CACHE_TTL', '86400')}s`")
+    st.markdown(f"**Primary model:** `{wrapper.primary_model}`")
+    st.markdown(f"**Fallback model:** `{wrapper.fallback_model or 'none'}`")
+    st.markdown(f"**Cache TTL:** `{settings.CACHE_TTL}s`")
     if st.button("Clear chat history"):
         st.session_state.messages = []
         st.session_state.last_metrics = None

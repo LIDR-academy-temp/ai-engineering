@@ -18,7 +18,7 @@ class Settings(BaseSettings):
     APP_ENV: Literal["development", "staging", "production"] = "development"
     LOG_LEVEL: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "DEBUG"
 
-    # --- Session 3 fields (LiteLLM wrapper, Redis cache, Streamlit transport) ---
+    # --- Session 3 fields (LiteLLM wrapper, Redis cache) ---
     PRIMARY_MODEL: str = "gpt-4o-mini"
     FALLBACK_MODEL: str = "claude-haiku-4-5-20251001"
     LLM_TIMEOUT: int = 30
@@ -26,8 +26,6 @@ class Settings(BaseSettings):
 
     REDIS_URL: str = "redis://localhost:6379"
     CACHE_TTL: int = 86400
-
-    ESTIMATOR_API_BASE_URL: str = "http://localhost:8000"
 
     @model_validator(mode="after")
     def validate_at_least_one_api_key(self) -> "Settings":

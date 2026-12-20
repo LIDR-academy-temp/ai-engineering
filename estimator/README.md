@@ -93,7 +93,7 @@ A partir de la Sesion 3 el servicio incorpora una capa de wrapper sobre el LLM q
 - **Fallback de proveedor** (LiteLLM Router) — si el modelo primario falla, se intenta el secundario
 - **Cache exact-match** en Redis — la misma transcripcion no vuelve a pagar tokens
 - **Streaming SSE** — endpoint `POST /api/v1/estimate/stream` que emite los tokens segun llegan
-- **UI Streamlit** — cliente real que consume el endpoint SSE
+- **UI Streamlit** — chat que llama directamente al wrapper
 
 ### Arrancar la stack completa
 
@@ -114,6 +114,18 @@ curl -N -X POST http://localhost:8000/api/v1/estimate/stream \
   -d '{"transcription": "We need a small CRM with auth, contacts and roles. MVP six weeks."}'
 ```
 
+El endpoint es para clientes externos (cualquier frontend que no sea Streamlit). Eventos:
+
+| Evento | Datos |
+|---|---|
+| `token` | Fragmento de texto. Un fragmento con saltos de linea llega en varias lineas `data:`, que se unen con `\n` |
+| `metrics` | JSON con `model`, `provider`, `usage`, `latency_ms` y `cache_hit` |
+| `done` | `[DONE]`: la respuesta esta completa |
+| `error` | Mensaje generico; sustituye a `metrics` y `done`. El detalle queda en el log del servidor |
+
+Si la respuesta esta en cache, llega completa en un unico evento `token`. Al ser un `POST`, en el
+navegador hay que leerlo con `fetch` (ver la demo HTML): `EventSource` solo admite `GET`.
+
 ### Verificar la cache
 
 ```bash
@@ -128,16 +140,18 @@ docker compose exec redis redis-cli KEYS 'estimation:*'
 
 ### Streamlit
 
-Streamlit corre **fuera** de Docker y consume el endpoint SSE por HTTP:
+Streamlit corre **fuera** de Docker y llama directamente al wrapper, sin pasar por la API.
+Solo necesita el `.env` y, para la cache, Redis:
 
 ```bash
 cd estimator
 uv sync
+docker compose up -d redis
 uv run streamlit run streamlit_app.py
 # Abrir http://localhost:8501
 ```
 
-La URL del backend se lee de `ESTIMATOR_API_BASE_URL` (default `http://localhost:8000`).
+Con `REDIS_URL=redis://localhost:6379`, la UI y la API comparten la misma cache.
 
 ---
 

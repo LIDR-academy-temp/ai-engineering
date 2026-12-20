@@ -135,3 +135,20 @@ def test_context_endpoint_matches_the_prompt_used_for_streaming() -> None:
     assert len(context["examples"]) == 3
     for example in context["examples"]:
         assert example["estimation"] in context["system_prompt"]
+
+
+def test_stream_endpoint_reports_errors_without_details() -> None:
+    class _BrokenWrapper:
+        def complete_stream(self, **_kwargs):
+            yield "Partial"
+            raise RuntimeError("secret detail")
+
+    app.dependency_overrides[get_llm_wrapper] = _BrokenWrapper
+    try:
+        with TestClient(app) as client:
+            body = client.post("/api/v1/estimate/stream", json={"transcription": "x" * 60}).text
+    finally:
+        app.dependency_overrides.pop(get_llm_wrapper, None)
+    assert "event: error" in body
+    assert "event: done" not in body
+    assert "secret detail" not in body
