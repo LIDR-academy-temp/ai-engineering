@@ -200,6 +200,7 @@ class _FakeProvider:
             model=model,
             messages=kwargs["messages"],
             stream=kwargs.get("stream", False),
+            stream_options=kwargs.get("stream_options"),
             mock_response="ok",
         )
 
@@ -252,3 +253,27 @@ def test_single_api_key_uses_only_that_provider(openai_key, anthropic_key, expec
 def test_no_key_for_any_configured_model_raises() -> None:
     with pytest.raises(ValueError, match="No API key available"):
         _make_wrapper(primary=GPT, fallback="gpt-4o", openai_key=None)
+
+
+def test_stream_returns_real_usage_and_caches_it() -> None:
+    wrapper = _make_wrapper()
+
+    def consume() -> dict:
+        stream = wrapper.complete_stream(system_prompt="sys", user_message="usr")
+        while True:
+            try:
+                next(stream)
+            except StopIteration as stop:
+                return stop.value
+
+    provider = _FakeProvider(failing=GPT)
+    with patch("litellm.completion", side_effect=provider):
+        live = consume()
+        cached = consume()
+    assert live["model"] == CLAUDE  # the model that answered, not the configured primary
+    assert live["provider"] == "anthropic"
+    assert live["usage"]["input_tokens"] > 0
+    assert live["usage"]["output_tokens"] > 0
+    assert live["cache_hit"] is False
+    assert cached["cache_hit"] is True
+    assert cached["usage"] == live["usage"]

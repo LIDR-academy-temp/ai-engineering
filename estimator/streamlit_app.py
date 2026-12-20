@@ -5,10 +5,15 @@ Streamlit acts as an HTTP client of the FastAPI service: it POSTs to
 ``st.write_stream``. The endpoint URL is read from ``ESTIMATOR_API_BASE_URL``
 (loaded from the same ``.env`` as the API), so the same UI works against a
 local uvicorn or against docker-compose.
+
+The sidebar shows what the model is working with: the active system prompt and
+the CAG examples (``GET /api/v1/context``) plus the metrics of the last call
+(``metrics`` SSE event).
 """
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Iterator
 
@@ -20,6 +25,7 @@ load_dotenv()
 
 API_BASE_URL = os.getenv("ESTIMATOR_API_BASE_URL", "http://localhost:8000")
 STREAM_ENDPOINT = f"{API_BASE_URL.rstrip('/')}/api/v1/estimate/stream"
+CONTEXT_ENDPOINT = f"{API_BASE_URL.rstrip('/')}/api/v1/context"
 
 st.set_page_config(page_title="Software Estimator", page_icon="📊")
 st.title("Software Estimator")
@@ -35,6 +41,8 @@ def stream_estimation(transcription: str) -> Iterator[str]:
     Per the SSE spec, a single message with internal newlines is serialised as
     multiple ``data:`` lines, and the client must join them with ``\\n`` to
     reconstruct the original payload. A blank line terminates the message.
+
+    The ``metrics`` event is not text: it is stored in the session for the sidebar.
     """
     payload = {"transcription": transcription}
     with httpx.stream(
@@ -54,6 +62,8 @@ def stream_estimation(transcription: str) -> Iterator[str]:
                     data_lines = []
                     if current_event == "token":
                         yield payload_text
+                    elif current_event == "metrics":
+                        st.session_state.last_metrics = json.loads(payload_text)
                     elif current_event == "error":
                         yield f"\n\n[error] {payload_text}"
                     elif current_event == "done":
@@ -70,8 +80,18 @@ def stream_estimation(transcription: str) -> Iterator[str]:
                 )
 
 
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_context() -> dict:
+    """Return the system prompt and CAG examples the API is using."""
+    response = httpx.get(CONTEXT_ENDPOINT, timeout=10.0)
+    response.raise_for_status()
+    return response.json()
+
+
 if "messages" not in st.session_state:
     st.session_state.messages = []
+if "last_metrics" not in st.session_state:
+    st.session_state.last_metrics = None
 
 for message in st.session_state.messages:
     with st.chat_message(message["role"]):
@@ -85,11 +105,18 @@ if prompt := st.chat_input("Paste your meeting transcription here..."):
     with st.chat_message("assistant"):
         placeholder = st.empty()
         full_response = ""
+        st.session_state.last_metrics = None
         try:
             for chunk in stream_estimation(prompt):
                 full_response += chunk
                 placeholder.markdown(full_response + "▍")
             placeholder.markdown(full_response)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 422:
+                full_response = "The transcription is too short: paste at least 50 characters."
+            else:
+                full_response = f"The estimator returned an error: {exc}"
+            placeholder.error(full_response)
         except httpx.HTTPError as exc:
             full_response = f"Could not reach the estimator at `{STREAM_ENDPOINT}`: {exc}"
             placeholder.error(full_response)
@@ -99,6 +126,32 @@ if prompt := st.chat_input("Paste your meeting transcription here..."):
 
 
 with st.sidebar:
+    st.header("Last call")
+    if metrics := st.session_state.last_metrics:
+        st.markdown(f"**Model:** `{metrics['model']}`")
+        col_in, col_out = st.columns(2)
+        col_in.metric("Input tokens", f"{metrics['usage']['input_tokens']:,}")
+        col_out.metric("Output tokens", f"{metrics['usage']['output_tokens']:,}")
+        st.metric("Response time", f"{metrics['latency_ms'] / 1000:.2f} s")
+        if metrics["cache_hit"]:
+            st.caption("Served from cache: token counts are those of the original call.")
+    else:
+        st.caption("Send a transcription to see its metrics.")
+
+    st.header("CAG context")
+    try:
+        context = fetch_context()
+    except httpx.HTTPError as exc:
+        st.warning(f"Could not load the context from the API: {exc}")
+    else:
+        with st.expander("System prompt (read-only)"):
+            st.code(context["system_prompt"], language="markdown", wrap_lines=True)
+        st.caption(f"{len(context['examples'])} reference estimations in the prompt")
+        for example in context["examples"]:
+            with st.expander(example["title"]):
+                st.markdown(f"**Meeting summary:** {example['meeting_summary']}")
+                st.markdown(example["estimation"])
+
     st.header("Service")
     st.code(STREAM_ENDPOINT, language="text")
     primary = os.getenv("PRIMARY_MODEL", "gpt-4o-mini")
@@ -108,4 +161,5 @@ with st.sidebar:
     st.markdown(f"**Cache TTL:** `{os.getenv('CACHE_TTL', '86400')}s`")
     if st.button("Clear chat history"):
         st.session_state.messages = []
+        st.session_state.last_metrics = None
         st.rerun()

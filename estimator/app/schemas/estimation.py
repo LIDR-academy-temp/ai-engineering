@@ -101,6 +101,21 @@ class EstimationResponse(BaseModel):
     cost_usd: float = Field(default=0.0, description="Estimated USD cost based on token usage")
 
 
+class ContextExample(BaseModel):
+    """A reference estimation injected in the system prompt."""
+
+    title: str
+    meeting_summary: str
+    estimation: str
+
+
+class ContextResponse(BaseModel):
+    """CAG context used by the streaming endpoint."""
+
+    system_prompt: str
+    examples: list[ContextExample]
+
+
 class StreamEstimationRequest(BaseModel):
     """Streaming endpoint request — only the transcription, knobs are not exposed."""
 

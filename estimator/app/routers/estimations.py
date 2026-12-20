@@ -1,12 +1,16 @@
 import asyncio
+import json
 from collections.abc import AsyncIterator
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException
 from sse_starlette.sse import EventSourceResponse
 
+from app.context.examples import select_examples
 from app.dependencies import get_llm_wrapper
 from app.schemas.estimation import (
+    ContextExample,
+    ContextResponse,
     EstimationRequest,
     EstimationResponse,
     StreamEstimationRequest,
@@ -23,6 +27,24 @@ from app.services.llm_wrapper import LLMWrapper
 log = structlog.get_logger()
 
 router = APIRouter(prefix="/api/v1", tags=["estimations"])
+
+STREAM_NUM_EXAMPLES = 3
+
+
+@router.get("/context", response_model=ContextResponse)
+async def get_context() -> ContextResponse:
+    """Return the system prompt and CAG examples that POST /estimate/stream uses."""
+    return ContextResponse(
+        system_prompt=build_system_prompt(num_examples=STREAM_NUM_EXAMPLES),
+        examples=[
+            ContextExample(
+                title=ex.title,
+                meeting_summary=ex.meeting_summary,
+                estimation=ex.estimation_markdown,
+            )
+            for ex in select_examples(STREAM_NUM_EXAMPLES)
+        ],
+    )
 
 
 @router.post("/estimate", response_model=EstimationResponse)
@@ -64,8 +86,11 @@ async def create_estimation_stream(
     two-phase preprocessing and structural validation, since both fight the UX
     benefit of streaming (intermediate phase 1 tokens would leak; validation
     only makes sense over the complete text).
+
+    Events: ``token`` (text), then ``metrics`` (JSON: model, provider, usage,
+    latency_ms, cache_hit) and ``done``; or ``error`` if the call fails.
     """
-    system_prompt = build_system_prompt()
+    system_prompt = build_system_prompt(num_examples=STREAM_NUM_EXAMPLES)
 
     async def event_generator() -> AsyncIterator[dict]:
         loop = asyncio.get_running_loop()
@@ -76,10 +101,14 @@ async def create_estimation_stream(
             max_tokens=request.max_tokens,
         )
 
+        result: dict | None = None
+
         def _next_chunk() -> str | None:
+            nonlocal result
             try:
                 return next(chunks)
-            except StopIteration:
+            except StopIteration as stop:
+                result = stop.value
                 return None
             except Exception as exc:  # noqa: BLE001 — surface as SSE error event
                 log.error("estimate_stream_failed", error=str(exc), error_type=type(exc).__name__)
@@ -92,6 +121,12 @@ async def create_estimation_stream(
                     break
                 if chunk:
                     yield {"event": "token", "data": chunk}
+            if result:
+                metrics = {
+                    key: result[key]
+                    for key in ("model", "provider", "usage", "latency_ms", "cache_hit")
+                }
+                yield {"event": "metrics", "data": json.dumps(metrics)}
             yield {"event": "done", "data": "[DONE]"}
         except Exception as exc:  # noqa: BLE001
             yield {"event": "error", "data": str(exc)}

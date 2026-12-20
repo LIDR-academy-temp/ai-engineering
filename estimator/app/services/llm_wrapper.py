@@ -22,7 +22,8 @@ Design notes
 from __future__ import annotations
 
 import time
-from typing import Any, Iterator
+from collections.abc import Generator
+from typing import Any
 
 import litellm
 import structlog
@@ -43,6 +44,8 @@ MODEL_COSTS: dict[str, dict[str, float]] = {
     "claude-haiku-4-5": {"input": 1.00, "output": 5.00},
     "claude-haiku-4-5-20251001": {"input": 1.00, "output": 5.00},
     "claude-sonnet-4-5": {"input": 3.00, "output": 15.00},
+    "claude-haiku-5-5": {"input": 0.10, "output": 0.50},  # prompts up to 100K tokens
+    "claude-sonnet-5-5": {"input": 2.00, "output": 10.00},
 }
 
 
@@ -180,14 +183,17 @@ class LLMWrapper:
         user_message: str,
         model_override: str | None = None,
         max_tokens: int = 4000,
-    ) -> Iterator[str]:
+    ) -> Generator[str, None, dict[str, Any]]:
         """Yield text chunks as they arrive from the model.
 
+        The generator's *return value* (``StopIteration.value``) is the same dict
+        shape that ``complete()`` returns, with the usage reported by the provider.
+
         Cache hits replay the cached estimation as a single chunk so the client UX
-        stays consistent. Cache misses stream live and the full text is cached
-        once the stream finishes (without ``cost_usd`` since LiteLLM does not
-        always report token usage for streaming calls).
+        stays consistent. Cache misses stream live and the full result is cached
+        once the stream finishes.
         """
+        t0 = time.perf_counter()
         cache_key_model = model_override or self.primary_model
         cache_key = EstimationCache.make_key(
             system_prompt=system_prompt,
@@ -200,7 +206,8 @@ class LLMWrapper:
         if cached:
             log.info("stream_cache_hit", chars=len(cached.get("estimation", "")))
             yield cached.get("estimation", "")
-            return
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            return {**cached, "latency_ms": latency_ms, "cache_hit": True}
 
         messages = [
             {"role": "system", "content": system_prompt},
@@ -218,11 +225,18 @@ class LLMWrapper:
             "llm_stream_started",
             model=model_override or self.primary_model,
         )
-        t0 = time.perf_counter()
+        t0 = time.perf_counter()  # time only the call, as complete() does
         full_text: list[str] = []
+        # Overwritten by what the chunks report: after a fallback the model differs.
+        model = model_override or self.primary_model
+        finish_reason = "stop"
+        usage: Any = None
         try:
             response = self._dispatch(model_override=model_override, **kwargs)
             for chunk in response:
+                model = getattr(chunk, "model", None) or model
+                usage = getattr(chunk, "usage", None) or usage
+                finish_reason = _extract_finish_reason(chunk) or finish_reason
                 delta = _extract_delta(chunk)
                 if delta:
                     full_text.append(delta)
@@ -238,21 +252,24 @@ class LLMWrapper:
             raise
 
         latency_ms = int((time.perf_counter() - t0) * 1000)
-        rendered = "".join(full_text)
-        log.info("llm_stream_completed", latency_ms=latency_ms, chars=len(rendered))
-
-        self.cache.set(
-            cache_key,
-            {
-                "estimation": rendered,
-                "model": model_override or self.primary_model,
-                "provider": _provider_from_model(model_override or self.primary_model),
-                "finish_reason": "stop",
-                "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
-                "latency_ms": latency_ms,
-                "cost_usd": 0.0,
-            },
+        result = _build_result(
+            text="".join(full_text),
+            model=model,
+            finish_reason=finish_reason,
+            usage=usage,
+            latency_ms=latency_ms,
         )
+        log.info(
+            "llm_stream_completed",
+            model=result["model"],
+            input_tokens=result["usage"]["input_tokens"],
+            output_tokens=result["usage"]["output_tokens"],
+            cost_usd=result["cost_usd"],
+            latency_ms=latency_ms,
+            finish_reason=result["finish_reason"],
+        )
+        self.cache.set(cache_key, result)
+        return {**result, "cache_hit": False}
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -301,6 +318,8 @@ class LLMWrapper:
         }
         if stream:
             kwargs["stream"] = True
+            # Ask for token usage in the last chunk; LiteLLM handles it for every provider.
+            kwargs["stream_options"] = {"include_usage": True}
 
         if thinking_budget is not None:
             target_model = model_override or self.primary_model
@@ -331,28 +350,36 @@ class LLMWrapper:
     @staticmethod
     def _normalise_response(response: Any, *, latency_ms: int) -> dict[str, Any]:
         choice = response.choices[0]
-        finish_reason = (choice.finish_reason or "stop").lower()
-        usage = response.usage
-        input_tokens = getattr(usage, "prompt_tokens", 0) or 0
-        output_tokens = getattr(usage, "completion_tokens", 0) or 0
-        total_tokens = getattr(usage, "total_tokens", input_tokens + output_tokens) or (
-            input_tokens + output_tokens
+        return _build_result(
+            text=choice.message.content or "",
+            model=response.model,
+            finish_reason=choice.finish_reason or "stop",
+            usage=response.usage,
+            latency_ms=latency_ms,
         )
 
-        model = _normalise_model_name(response.model)
-        return {
-            "estimation": choice.message.content or "",
-            "model": model,
-            "provider": _provider_from_model(model),
-            "finish_reason": finish_reason,
-            "usage": {
-                "input_tokens": input_tokens,
-                "output_tokens": output_tokens,
-                "total_tokens": total_tokens,
-            },
-            "latency_ms": latency_ms,
-            "cost_usd": _estimate_cost(model, input_tokens, output_tokens),
-        }
+
+def _build_result(
+    *, text: str, model: str, finish_reason: str, usage: Any, latency_ms: int
+) -> dict[str, Any]:
+    """Build the provider-agnostic result shared by blocking and streaming calls."""
+    input_tokens = getattr(usage, "prompt_tokens", 0) or 0
+    output_tokens = getattr(usage, "completion_tokens", 0) or 0
+    total_tokens = getattr(usage, "total_tokens", 0) or (input_tokens + output_tokens)
+    model = _normalise_model_name(model)
+    return {
+        "estimation": text,
+        "model": model,
+        "provider": _provider_from_model(model),
+        "finish_reason": finish_reason.lower(),
+        "usage": {
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "total_tokens": total_tokens,
+        },
+        "latency_ms": latency_ms,
+        "cost_usd": _estimate_cost(model, input_tokens, output_tokens),
+    }
 
 
 def _extract_delta(chunk: Any) -> str:
@@ -363,3 +390,11 @@ def _extract_delta(chunk: Any) -> str:
         return ""
     content = getattr(delta, "content", None)
     return content or ""
+
+
+def _extract_finish_reason(chunk: Any) -> str | None:
+    """Pull the finish reason out of a streaming chunk (only the last ones carry it)."""
+    try:
+        return getattr(chunk.choices[0], "finish_reason", None)
+    except (AttributeError, IndexError):
+        return None

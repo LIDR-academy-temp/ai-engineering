@@ -1,3 +1,4 @@
+import json
 from collections.abc import Iterator
 
 from fastapi.testclient import TestClient
@@ -94,3 +95,43 @@ def test_stream_endpoint_rejects_short_transcription() -> None:
         assert response.status_code == 422
     finally:
         app.dependency_overrides.pop(get_llm_wrapper, None)
+
+
+def test_stream_endpoint_emits_metrics_before_done() -> None:
+    metrics = {
+        "model": "gpt-4o-mini",
+        "provider": "openai",
+        "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+        "latency_ms": 42,
+        "cache_hit": False,
+    }
+
+    class _MetricsWrapper:
+        def complete_stream(self, **_kwargs):
+            yield "Hello"
+            return {**metrics, "estimation": "Hello"}
+
+    app.dependency_overrides[get_llm_wrapper] = _MetricsWrapper
+    try:
+        with TestClient(app) as client:
+            body = client.post("/api/v1/estimate/stream", json={"transcription": "x" * 60}).text
+    finally:
+        app.dependency_overrides.pop(get_llm_wrapper, None)
+    assert body.index("event: token") < body.index("event: metrics") < body.index("event: done")
+    line = next(ln for ln in body.splitlines() if ln.startswith("data: {"))
+    assert json.loads(line.removeprefix("data: ")) == metrics
+
+
+def test_context_endpoint_matches_the_prompt_used_for_streaming() -> None:
+    stub = _StubWrapper(chunks=["ok"])
+    app.dependency_overrides[get_llm_wrapper] = lambda: stub
+    try:
+        with TestClient(app) as client:
+            context = client.get("/api/v1/context").json()
+            client.post("/api/v1/estimate/stream", json={"transcription": "x" * 60})
+    finally:
+        app.dependency_overrides.pop(get_llm_wrapper, None)
+    assert context["system_prompt"] == stub.calls[0]["system_prompt"]
+    assert len(context["examples"]) == 3
+    for example in context["examples"]:
+        assert example["estimation"] in context["system_prompt"]
