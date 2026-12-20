@@ -2,6 +2,8 @@
 
 Servicio de estimacion de proyectos de software impulsado por IA, utilizando una arquitectura **Cache Augmented Generation (CAG)**.
 
+Para levantarlo y probarlo paso a paso, consulta el [quickstart](docs/quickstart.md).
+
 ## Que es CAG y por que lo usamos
 
 CAG (Cache Augmented Generation) es un patron de arquitectura donde el contexto relevante se inyecta directamente en el prompt del LLM como texto estatico. En esta fase del proyecto, las estimaciones de referencia se incluyen como ejemplos dentro del prompt del sistema, sin necesidad de una base de datos vectorial ni busqueda semantica.
