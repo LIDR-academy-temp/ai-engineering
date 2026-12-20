@@ -6,9 +6,12 @@ Design notes
 - The wrapper exposes two primitives: ``complete()`` (blocking, full response) and
   ``complete_stream()`` (yields chunks). Higher-level orchestration (preprocessing,
   validation, prompt building) stays in ``llm_service.py``.
-- The Router is configured with two deployments under the same ``model_name``
-  ("estimator") so LiteLLM can switch from primary to fallback transparently.
-  When the caller overrides the model per-request (Session 2 live demos), we
+- The Router holds one deployment per group ("estimator" and "estimator-fallback").
+  They must NOT share a ``model_name``: LiteLLM load-balances between deployments
+  of the same group, which would send about half the traffic to the fallback.
+- API keys are matched to each model's provider, so either provider can be primary.
+  Models whose provider has no key are left out of the Router.
+- When the caller overrides the model per-request (Session 2 live demos), we
   bypass the Router and call ``litellm.completion`` directly with explicit
   credentials — that path has no fallback by design.
 - The cache key includes the full system prompt and the generation knobs, so any
@@ -28,6 +31,9 @@ from litellm import Router
 from app.services.cache import EstimationCache
 
 log = structlog.get_logger()
+
+PRIMARY_GROUP = "estimator"
+FALLBACK_GROUP = "estimator-fallback"
 
 
 # Cost per 1M tokens (USD). Update as pricing changes.
@@ -76,34 +82,23 @@ class LLMWrapper:
     ):
         self.openai_api_key = openai_api_key
         self.anthropic_api_key = anthropic_api_key
-        self.primary_model = primary_model
-        self.fallback_model = fallback_model
         self.timeout = timeout
         self.num_retries = num_retries
         self.cache = cache
 
-        self.router = Router(
-            model_list=[
-                {
-                    "model_name": "estimator",
-                    "litellm_params": {
-                        "model": primary_model,
-                        "api_key": openai_api_key,
-                        "timeout": timeout,
-                    },
-                },
-                {
-                    "model_name": "estimator",
-                    "litellm_params": {
-                        "model": fallback_model,
-                        "api_key": anthropic_api_key,
-                        "timeout": timeout,
-                    },
-                },
-            ],
-            fallbacks=[{"estimator": ["estimator"]}],
-            num_retries=num_retries,
-        )
+        usable = [m for m in (primary_model, fallback_model) if self._has_credentials(m)]
+        if not usable:
+            raise ValueError(
+                f"No API key available for PRIMARY_MODEL={primary_model!r} "
+                f"or FALLBACK_MODEL={fallback_model!r}"
+            )
+        # With a single usable model, it becomes the primary and there is no fallback.
+        self.primary_model = usable[0]
+        self.fallback_model = usable[1] if len(usable) > 1 else None
+        if self.fallback_model is None:
+            log.warning("llm_fallback_disabled", model=self.primary_model)
+
+        self.router = self._build_router()
 
     # ------------------------------------------------------------------
     # Public API
@@ -263,6 +258,34 @@ class LLMWrapper:
     # Internal helpers
     # ------------------------------------------------------------------
 
+    def _api_key_for(self, model: str) -> str | None:
+        if _provider_from_model(model) == "anthropic":
+            return self.anthropic_api_key
+        return self.openai_api_key
+
+    def _has_credentials(self, model: str) -> bool:
+        return bool(self._api_key_for(model))
+
+    def _build_router(self) -> Router:
+        groups = {PRIMARY_GROUP: self.primary_model}
+        if self.fallback_model:
+            groups[FALLBACK_GROUP] = self.fallback_model
+        return Router(
+            model_list=[
+                {
+                    "model_name": group,
+                    "litellm_params": {
+                        "model": model,
+                        "api_key": self._api_key_for(model),
+                        "timeout": self.timeout,
+                    },
+                }
+                for group, model in groups.items()
+            ],
+            fallbacks=[{PRIMARY_GROUP: [FALLBACK_GROUP]}] if self.fallback_model else [],
+            num_retries=self.num_retries,
+        )
+
     def _build_call_kwargs(
         self,
         *,
@@ -296,19 +319,14 @@ class LLMWrapper:
         """Call the Router (with fallback) or LiteLLM directly when the caller
         wants a specific model."""
         if model_override:
-            api_key = (
-                self.anthropic_api_key
-                if _provider_from_model(model_override) == "anthropic"
-                else self.openai_api_key
-            )
             return litellm.completion(
                 model=model_override,
-                api_key=api_key,
+                api_key=self._api_key_for(model_override),
                 timeout=self.timeout,
                 num_retries=self.num_retries,
                 **kwargs,
             )
-        return self.router.completion(model="estimator", **kwargs)
+        return self.router.completion(model=PRIMARY_GROUP, **kwargs)
 
     @staticmethod
     def _normalise_response(response: Any, *, latency_ms: int) -> dict[str, Any]:

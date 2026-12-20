@@ -2,6 +2,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import fakeredis
+import litellm
 import pytest
 
 from app.services.cache import EstimationCache
@@ -155,3 +156,99 @@ def test_complete_stream_yields_chunks_and_caches(wrapper: LLMWrapper) -> None:
         )
     assert router_call.call_count == 0
     assert "".join(replayed) == "Hello world"
+
+
+# ---------------------------------------------------------------------------
+# Router behaviour — these run the real Router and fake only the provider call
+# ---------------------------------------------------------------------------
+
+GPT = "gpt-4o-mini"
+CLAUDE = "claude-haiku-4-5-20251001"
+_real_completion = litellm.completion
+
+
+def _make_wrapper(
+    primary: str = GPT,
+    fallback: str = CLAUDE,
+    openai_key: str | None = "fake-openai",
+    anthropic_key: str | None = "fake-anthropic",
+) -> LLMWrapper:
+    return LLMWrapper(
+        openai_api_key=openai_key,
+        anthropic_api_key=anthropic_key,
+        primary_model=primary,
+        fallback_model=fallback,
+        timeout=5,
+        num_retries=0,
+        cache=EstimationCache(fakeredis.FakeRedis(decode_responses=True), ttl=60),
+    )
+
+
+class _FakeProvider:
+    """Replaces ``litellm.completion``; records (model, api_key) and can fail per model."""
+
+    def __init__(self, failing: str | None = None) -> None:
+        self.failing = failing
+        self.calls: list[tuple[str, str | None]] = []
+
+    def __call__(self, **kwargs):
+        model = kwargs["model"]
+        self.calls.append((model, kwargs.get("api_key")))
+        if model == self.failing:
+            raise litellm.InternalServerError("down", llm_provider="test", model=model)
+        return _real_completion(
+            model=model,
+            messages=kwargs["messages"],
+            stream=kwargs.get("stream", False),
+            mock_response="ok",
+        )
+
+
+def _complete_many(wrapper: LLMWrapper, n: int = 20) -> None:
+    for i in range(n):  # distinct messages, so the cache never answers
+        wrapper.complete(system_prompt="sys", user_message=f"usr {i}")
+
+
+@pytest.mark.parametrize(
+    ("primary", "fallback", "expected"),
+    [(GPT, CLAUDE, (GPT, "fake-openai")), (CLAUDE, GPT, (CLAUDE, "fake-anthropic"))],
+)
+def test_healthy_primary_gets_all_traffic_with_its_own_key(primary, fallback, expected) -> None:
+    provider = _FakeProvider()
+    with patch("litellm.completion", side_effect=provider):
+        _complete_many(_make_wrapper(primary, fallback))
+    assert set(provider.calls) == {expected}
+
+
+def test_falls_back_when_primary_fails() -> None:
+    provider = _FakeProvider(failing=GPT)
+    with patch("litellm.completion", side_effect=provider):
+        result = _make_wrapper().complete(system_prompt="sys", user_message="usr")
+    assert provider.calls[0] == (GPT, "fake-openai")
+    assert provider.calls[-1] == (CLAUDE, "fake-anthropic")
+    assert result["provider"] == "anthropic"
+    assert result["estimation"] == "ok"
+
+
+def test_stream_falls_back_when_primary_fails() -> None:
+    provider = _FakeProvider(failing=GPT)
+    with patch("litellm.completion", side_effect=provider):
+        chunks = list(_make_wrapper().complete_stream(system_prompt="sys", user_message="usr"))
+    assert "".join(chunks) == "ok"
+    assert provider.calls[-1] == (CLAUDE, "fake-anthropic")
+
+
+@pytest.mark.parametrize(
+    ("openai_key", "anthropic_key", "expected"),
+    [("fake-openai", None, (GPT, "fake-openai")), (None, "fake-anthropic", (CLAUDE, "fake-anthropic"))],
+)
+def test_single_api_key_uses_only_that_provider(openai_key, anthropic_key, expected) -> None:
+    provider = _FakeProvider()
+    with patch("litellm.completion", side_effect=provider):
+        _complete_many(_make_wrapper(openai_key=openai_key, anthropic_key=anthropic_key))
+    assert set(provider.calls) == {expected}
+
+
+def test_no_key_for_any_configured_model_raises() -> None:
+    with pytest.raises(ValueError, match="No API key available"):
+        _make_wrapper(primary=GPT, fallback="gpt-4o", openai_key=None)
