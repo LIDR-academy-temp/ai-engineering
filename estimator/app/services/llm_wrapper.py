@@ -69,6 +69,18 @@ def _provider_from_model(model: str) -> str:
     return "unknown"
 
 
+def _provider_params(model: str) -> dict[str, str]:
+    """Tell LiteLLM the provider explicitly.
+
+    It otherwise infers it from a model list that it downloads at import time, so a
+    recent model would be rejected whenever that download fails.
+    """
+    provider = _provider_from_model(model)
+    if "/" in model or provider == "unknown":
+        return {}
+    return {"custom_llm_provider": provider}
+
+
 class LLMWrapper:
     """Unified LLM client with cache, fallback, and cost tracking."""
 
@@ -173,7 +185,7 @@ class LLMWrapper:
             latency_ms=latency_ms,
             finish_reason=result["finish_reason"],
         )
-        self.cache.set(cache_key, result)
+        self._store(cache_key, result)
         return {**result, "cache_hit": False}
 
     def complete_stream(
@@ -268,12 +280,19 @@ class LLMWrapper:
             latency_ms=latency_ms,
             finish_reason=result["finish_reason"],
         )
-        self.cache.set(cache_key, result)
+        self._store(cache_key, result)
         return {**result, "cache_hit": False}
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    def _store(self, cache_key: str, result: dict[str, Any]) -> None:
+        """Cache complete answers only, so a bad one is not replayed until the TTL ends."""
+        if result["finish_reason"] == "stop" and result["estimation"].strip():
+            self.cache.set(cache_key, result)
+        else:
+            log.info("cache_skipped", finish_reason=result["finish_reason"])
 
     def _api_key_for(self, model: str) -> str | None:
         if _provider_from_model(model) == "anthropic":
@@ -294,6 +313,7 @@ class LLMWrapper:
                     "litellm_params": {
                         "model": model,
                         "api_key": self._api_key_for(model),
+                        **_provider_params(model),
                         "timeout": self.timeout,
                     },
                 }
@@ -343,6 +363,7 @@ class LLMWrapper:
                 api_key=self._api_key_for(model_override),
                 timeout=self.timeout,
                 num_retries=self.num_retries,
+                **_provider_params(model_override),
                 **kwargs,
             )
         return self.router.completion(model=PRIMARY_GROUP, **kwargs)

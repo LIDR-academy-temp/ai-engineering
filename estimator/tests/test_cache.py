@@ -59,3 +59,14 @@ def test_set_applies_ttl(cache: EstimationCache) -> None:
     ttl = cache.redis.ttl(key)
     # Within 1 second of the configured TTL.
     assert 0 < ttl <= 60
+
+
+def test_corrupt_entry_is_a_miss(cache: EstimationCache) -> None:
+    cache.redis.set("estimation:bad", "{not json")
+    assert cache.get("estimation:bad") is None
+
+
+def test_unreachable_redis_is_a_miss_and_does_not_raise() -> None:
+    cache = EstimationCache.from_url("redis://127.0.0.1:1")
+    assert cache.get("estimation:x") is None
+    cache.set("estimation:x", {"x": 1})

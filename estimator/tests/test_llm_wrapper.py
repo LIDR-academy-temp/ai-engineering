@@ -198,6 +198,7 @@ class _FakeProvider:
             raise litellm.InternalServerError("down", llm_provider="test", model=model)
         return _real_completion(
             model=model,
+            custom_llm_provider=kwargs.get("custom_llm_provider"),
             messages=kwargs["messages"],
             stream=kwargs.get("stream", False),
             stream_options=kwargs.get("stream_options"),
@@ -277,3 +278,36 @@ def test_stream_returns_real_usage_and_caches_it() -> None:
     assert live["cache_hit"] is False
     assert cached["cache_hit"] is True
     assert cached["usage"] == live["usage"]
+
+
+def test_fallback_answer_is_cached_for_both_endpoints() -> None:
+    wrapper = _make_wrapper()
+    provider = _FakeProvider(failing=GPT)
+    with patch("litellm.completion", side_effect=provider):
+        first = wrapper.complete(system_prompt="sys", user_message="usr")
+        calls = len(provider.calls)
+        second = wrapper.complete(system_prompt="sys", user_message="usr")
+        streamed = list(wrapper.complete_stream(system_prompt="sys", user_message="usr"))
+    assert first["cache_hit"] is False
+    assert second["cache_hit"] is True
+    assert streamed == [first["estimation"]]
+    assert len(provider.calls) == calls  # no further provider calls
+
+
+@pytest.mark.parametrize(("content", "finish_reason"), [("", "stop"), ("half an ans", "length")])
+def test_incomplete_answers_are_not_cached(wrapper: LLMWrapper, content, finish_reason) -> None:
+    fake = _fake_completion(model=GPT, content=content)
+    fake.choices[0].finish_reason = finish_reason
+    with patch.object(wrapper.router, "completion", return_value=fake) as mocked:
+        wrapper.complete(system_prompt="sys", user_message="usr")
+        again = wrapper.complete(system_prompt="sys", user_message="usr")
+    assert mocked.call_count == 2
+    assert again["cache_hit"] is False
+
+
+def test_models_missing_from_litellm_list_are_accepted() -> None:
+    provider = _FakeProvider()
+    wrapper = _make_wrapper(primary="claude-not-in-litellm-list", fallback=GPT)
+    with patch("litellm.completion", side_effect=provider):
+        wrapper.complete(system_prompt="sys", user_message="usr")
+    assert provider.calls == [("claude-not-in-litellm-list", "fake-anthropic")]
