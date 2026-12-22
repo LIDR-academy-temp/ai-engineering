@@ -18,7 +18,7 @@ class Settings(BaseSettings):
     APP_ENV: Literal["development", "staging", "production"] = "development"
     LOG_LEVEL: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "DEBUG"
 
-    # --- Session 3 fields (LiteLLM wrapper, Redis cache, Streamlit transport) ---
+    # --- Session 3 fields (LiteLLM wrapper, Redis cache) ---
     PRIMARY_MODEL: str = "gpt-4o-mini"
     FALLBACK_MODEL: str = "claude-haiku-4-5-20251001"
     LLM_TIMEOUT: int = 30
@@ -27,7 +27,24 @@ class Settings(BaseSettings):
     REDIS_URL: str = "redis://localhost:6379"
     CACHE_TTL: int = 86400
 
-    ESTIMATOR_API_BASE_URL: str = "http://localhost:8000"
+    # --- Session 3 fields (structured logging and observability) ---
+    # auto: console in development, JSON lines in staging and production.
+    LOG_FORMAT: Literal["auto", "console", "json"] = "auto"
+    OBSERVABILITY_SERVICE_NAME: str = "estimator"
+    # Comma-separated: langfuse, logfire. Empty = structlog output only.
+    OBSERVABILITY_BACKENDS: str = ""
+    # Send the transcription and the estimation to the exporters (never to stdout).
+    OBSERVABILITY_CAPTURE_CONTENT: bool = False
+
+    LANGFUSE_PUBLIC_KEY: str | None = None
+    LANGFUSE_SECRET_KEY: str | None = None
+    # Self-hosted Langfuse (docker compose) by default; https://cloud.langfuse.com for Cloud.
+    LANGFUSE_HOST: str = "http://localhost:3000"
+
+    LOGFIRE_TOKEN: str | None = None
+    # Without a Logfire token, Logfire's SDK can export to any OTLP endpoint.
+    OTEL_EXPORTER_OTLP_ENDPOINT: str | None = None
+    OTEL_EXPORTER_OTLP_HEADERS: str | None = None
 
     @model_validator(mode="after")
     def validate_at_least_one_api_key(self) -> "Settings":

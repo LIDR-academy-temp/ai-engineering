@@ -20,6 +20,7 @@ log = structlog.get_logger()
 
 DEFAULT_MAX_TOKENS = 4000
 EXTRACTION_MAX_TOKENS = 1500
+DEFAULT_NUM_EXAMPLES = 3
 
 
 class LLMServiceError(Exception):
@@ -85,7 +86,7 @@ class GenerationOptions:
 
     preprocessing: PreprocessingMode = "none"
     example_format: ExampleFormat = "markdown"
-    num_examples: int = 3
+    num_examples: int = DEFAULT_NUM_EXAMPLES
     use_examples: bool = True
     model: str | None = None
     max_tokens: int = DEFAULT_MAX_TOKENS
@@ -99,7 +100,7 @@ class GenerationOptions:
 
 def build_system_prompt(
     example_format: ExampleFormat = "markdown",
-    num_examples: int = 3,
+    num_examples: int = DEFAULT_NUM_EXAMPLES,
     use_examples: bool = True,
     inline_cleaning: bool = False,
 ) -> str:
@@ -239,7 +240,7 @@ def generate_estimation(
             thinking_budget=opts.thinking_budget,
         )
     except Exception as exc:
-        log.error("llm_call_failed", error=str(exc), error_type=type(exc).__name__)
+        log.error("estimation_failed", error=str(exc), error_type=type(exc).__name__)
         raise LLMServiceError(f"LLM call failed: {exc}") from exc
 
     result["usage"]["preprocessing_input_tokens"] = prep_usage["input"]

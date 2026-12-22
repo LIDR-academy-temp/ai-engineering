@@ -16,6 +16,13 @@ services:
     # (redis://localhost:6379) is meant for running uvicorn outside Docker.
     environment:
       REDIS_URL: redis://redis:6379
+      # A self-hosted Langfuse runs in its own compose project, published on the
+      # host's port 3000; from this container the host is host.docker.internal.
+      LANGFUSE_HOST: ${LANGFUSE_HOST_FROM_DOCKER:-http://host.docker.internal:3000}
+
+    # Makes host.docker.internal resolve on Linux too (Docker Desktop already does).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
 
     depends_on:
       redis:

@@ -5,11 +5,15 @@ from pydantic import BaseModel, Field
 PreprocessingMode = Literal["none", "inline_cleaning", "two_phase"]
 ExampleFormat = Literal["markdown", "json", "narrative"]
 
+MIN_TRANSCRIPTION_LENGTH = 50
+
 
 class EstimationRequest(BaseModel):
     """Incoming request containing a meeting transcription to estimate."""
 
-    transcription: str = Field(..., min_length=50, description="Meeting transcription text")
+    transcription: str = Field(
+        ..., min_length=MIN_TRANSCRIPTION_LENGTH, description="Meeting transcription text"
+    )
 
     preprocessing: PreprocessingMode = Field(
         default="none",
@@ -101,9 +105,26 @@ class EstimationResponse(BaseModel):
     cost_usd: float = Field(default=0.0, description="Estimated USD cost based on token usage")
 
 
+class ContextExample(BaseModel):
+    """A reference estimation injected in the system prompt."""
+
+    title: str
+    meeting_summary: str
+    estimation: str
+
+
+class ContextResponse(BaseModel):
+    """CAG context used by the streaming endpoint."""
+
+    system_prompt: str
+    examples: list[ContextExample]
+
+
 class StreamEstimationRequest(BaseModel):
     """Streaming endpoint request — only the transcription, knobs are not exposed."""
 
-    transcription: str = Field(..., min_length=50, description="Meeting transcription text")
+    transcription: str = Field(
+        ..., min_length=MIN_TRANSCRIPTION_LENGTH, description="Meeting transcription text"
+    )
     model: str | None = Field(default=None, description="Override the default model")
     max_tokens: int = Field(default=4000, gt=0, le=16000)

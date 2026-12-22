@@ -15,6 +15,8 @@ from typing import Any
 
 import redis
 import structlog
+from redis.backoff import NoBackoff
+from redis.retry import Retry
 
 log = structlog.get_logger()
 
@@ -28,7 +30,16 @@ class EstimationCache:
 
     @classmethod
     def from_url(cls, url: str, ttl: int = 86400) -> "EstimationCache":
-        return cls(redis.from_url(url, decode_responses=True), ttl=ttl)
+        # The cache is optional: if Redis is down, fail fast and go to the LLM instead
+        # of making the user wait for connection retries.
+        client = redis.from_url(
+            url,
+            decode_responses=True,
+            socket_connect_timeout=0.5,
+            socket_timeout=1,
+            retry=Retry(NoBackoff(), 0),
+        )
+        return cls(client, ttl=ttl)
 
     @staticmethod
     def make_key(
@@ -59,14 +70,22 @@ class EstimationCache:
             log.warning("cache_get_failed", error=str(exc))
             return None
         if cached:
-            log.info("cache_hit", key_prefix=key[:24])
-            return json.loads(cached)
-        log.info("cache_miss", key_prefix=key[:24])
+            try:
+                response = json.loads(cached)
+            except ValueError:
+                log.warning("cache_entry_corrupt", key_prefix=key[:24])
+                return None
+            log.debug("cache_hit", key_prefix=key[:24])
+            return response
+        log.debug("cache_miss", key_prefix=key[:24])
         return None
 
-    def set(self, key: str, response: dict[str, Any]) -> None:
+    def set(self, key: str, response: dict[str, Any]) -> bool:
+        """Store the response; return False if Redis is unavailable."""
         try:
             self.redis.setex(key, self.ttl, json.dumps(response))
-            log.info("cache_stored", key_prefix=key[:24], ttl=self.ttl)
         except redis.RedisError as exc:
             log.warning("cache_set_failed", error=str(exc))
+            return False
+        log.debug("cache_stored", key_prefix=key[:24], ttl=self.ttl)
+        return True
