@@ -155,6 +155,38 @@ uv run streamlit run streamlit_app.py
 
 Con `REDIS_URL=redis://localhost:6379`, la UI y la API comparten la misma cache.
 
+### Logging estructurado y observabilidad
+
+Toda llamada al LLM, ya la responda el modelo primario, el de respaldo o la cache, deja
+un evento `llm_call` en el log de structlog (`app/services/llm_wrapper.py`):
+
+| Campo | Contenido |
+|---|---|
+| `outcome` | `success`, `cache_hit`, `error` o `cancelled` (el cliente dejo de leer el stream) |
+| `route` | `primary`, `fallback`, `cache`, `override` (modelo pedido en la peticion) o `router` (si fallo) |
+| `model`, `provider`, `requested_model`, `fallback_used` | Que modelo respondio y cual se pidio |
+| `input_tokens`, `output_tokens`, `cost_usd` | Uso y coste; en un acierto de cache, coste 0 y `saved_cost_usd` |
+| `latency_ms`, `finish_reason`, `cache_stored` | Tiempo de la llamada, motivo de fin y si se guardo en cache |
+| `request_id`, `client`, `session_id`, `http_path` | Contexto de la peticion, vinculado con `structlog.contextvars` |
+
+Si la llamada llega a un proveedor, antes se registra `llm_call_started` con el mismo `call_id`.
+
+- **Salida**: consola legible en `development` y una linea JSON por evento en
+  `staging`/`production`. `LOG_FORMAT=json|console` lo fuerza.
+- **Contexto por peticion**: la API acepta o genera `X-Request-ID` y lo devuelve en la
+  respuesta; Streamlit genera uno por mensaje y lo muestra en el panel lateral.
+- **Exportadores** (`OBSERVABILITY_BACKENDS=langfuse,logfire`), en `app/observability.py`:
+  - **Langfuse**: cada llamada se convierte en una *generation* con modelo, tokens, coste,
+    latencia real y resultado, agrupada en un *trace* por `request_id`. Por defecto apunta
+    a una instancia autoalojada en `http://localhost:3000`; desde el contenedor de la API,
+    `docker-compose.yml` usa `http://host.docker.internal:3000`.
+  - **Logfire**: recibe todos los eventos de structlog. Sin token, exporta por OTLP a
+    `OTEL_EXPORTER_OTLP_ENDPOINT` (por ejemplo, un colector OpenTelemetry propio).
+- **Privacidad**: la transcripcion y la estimacion solo se envian a los exportadores si
+  `OBSERVABILITY_CAPTURE_CONTENT=true`, y nunca se escriben en el log.
+
+Los pasos para levantar Langfuse autoalojado estan en el [quickstart](docs/quickstart.md#7-observabilidad-opcional).
+
 ---
 
 > Este proyecto forma parte del **Master en AI Engineering** y servira como base para evolucionar hacia una arquitectura RAG con base de datos vectorial en modulos posteriores.

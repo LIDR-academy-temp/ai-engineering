@@ -7,6 +7,10 @@ consume the same wrapper through ``POST /api/v1/estimate/stream`` (SSE).
 
 The sidebar shows what the model is working with: the active system prompt, the CAG
 examples and the metrics of the last call.
+
+Every message runs inside a logging context (``request_id``, ``session_id``,
+``client="streamlit"``), so the wrapper's ``llm_call`` event can be traced back to it in
+the terminal, in the JSON logs and in Langfuse/Logfire.
 """
 
 from __future__ import annotations
@@ -18,6 +22,7 @@ import streamlit as st
 from app.config import get_settings
 from app.context.examples import select_examples
 from app.dependencies import get_llm_wrapper
+from app.observability import configure_logging, new_request_id, request_context
 from app.schemas.estimation import MIN_TRANSCRIPTION_LENGTH
 from app.services.llm_service import DEFAULT_NUM_EXAMPLES, build_system_prompt
 
@@ -27,6 +32,7 @@ st.caption("Paste a meeting transcription. The answer streams token by token fro
 
 try:
     settings = get_settings()
+    configure_logging(settings)  # once per process; later reruns skip it
     wrapper = get_llm_wrapper()
 except ValueError as exc:  # missing API key or invalid settings
     st.error("The estimator is not configured. Check the API keys and models in `.env`.")
@@ -53,14 +59,23 @@ def answer(transcription: str) -> str:
         )
         st.error(message)
         return message
+    request_id = new_request_id()
+    st.session_state.last_request_id = request_id
     try:
-        return st.write_stream(stream_estimation(transcription))
+        with request_context(
+            request_id=request_id,
+            session_id=st.session_state.session_id,
+            client="streamlit",
+        ):
+            return st.write_stream(stream_estimation(transcription))
     except Exception as exc:  # noqa: BLE001 — the wrapper already logs the details
         message = f"The estimation failed ({type(exc).__name__}). See the terminal for details."
         st.error(message)
         return message
 
 
+if "session_id" not in st.session_state:
+    st.session_state.session_id = new_request_id()
 if "messages" not in st.session_state:
     st.session_state.messages = []
 if "last_metrics" not in st.session_state:
@@ -91,6 +106,7 @@ with st.sidebar:
         st.metric("Response time", f"{metrics['latency_ms'] / 1000:.2f} s")
         if metrics["cache_hit"]:
             st.caption("Served from cache: token counts are those of the original call.")
+        st.caption(f"Request ID: `{st.session_state.get('last_request_id', '-')}`")
     else:
         st.caption("Send a transcription to see its metrics.")
 

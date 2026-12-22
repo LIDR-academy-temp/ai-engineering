@@ -240,7 +240,7 @@ def generate_estimation(
             thinking_budget=opts.thinking_budget,
         )
     except Exception as exc:
-        log.error("llm_call_failed", error=str(exc), error_type=type(exc).__name__)
+        log.error("estimation_failed", error=str(exc), error_type=type(exc).__name__)
         raise LLMServiceError(f"LLM call failed: {exc}") from exc
 
     result["usage"]["preprocessing_input_tokens"] = prep_usage["input"]

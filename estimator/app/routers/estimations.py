@@ -94,7 +94,6 @@ async def create_estimation_stream(
     system_prompt = build_system_prompt()
 
     async def event_generator() -> AsyncIterator[dict]:
-        loop = asyncio.get_running_loop()
         chunks = wrapper.complete_stream(
             system_prompt=system_prompt,
             user_message=request.transcription,
@@ -117,7 +116,8 @@ async def create_estimation_stream(
 
         try:
             while True:
-                chunk = await loop.run_in_executor(None, _next_chunk)
+                # to_thread copies the context, so the wrapper's events keep the request_id.
+                chunk = await asyncio.to_thread(_next_chunk)
                 if chunk is None:
                     break
                 if chunk:

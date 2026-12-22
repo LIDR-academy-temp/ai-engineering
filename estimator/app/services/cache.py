@@ -75,14 +75,17 @@ class EstimationCache:
             except ValueError:
                 log.warning("cache_entry_corrupt", key_prefix=key[:24])
                 return None
-            log.info("cache_hit", key_prefix=key[:24])
+            log.debug("cache_hit", key_prefix=key[:24])
             return response
-        log.info("cache_miss", key_prefix=key[:24])
+        log.debug("cache_miss", key_prefix=key[:24])
         return None
 
-    def set(self, key: str, response: dict[str, Any]) -> None:
+    def set(self, key: str, response: dict[str, Any]) -> bool:
+        """Store the response; return False if Redis is unavailable."""
         try:
             self.redis.setex(key, self.ttl, json.dumps(response))
-            log.info("cache_stored", key_prefix=key[:24], ttl=self.ttl)
         except redis.RedisError as exc:
             log.warning("cache_set_failed", error=str(exc))
+            return False
+        log.debug("cache_stored", key_prefix=key[:24], ttl=self.ttl)
+        return True

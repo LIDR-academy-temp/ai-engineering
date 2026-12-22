@@ -54,7 +54,10 @@ Key design points future changes should respect:
 - **Pricing assumptions** (62.50 EUR/h dev, 50 EUR/h designer) live in `build_system_prompt`. Edit there, not in examples. Each canonical example must satisfy `sum_h == total_hours` and `sum_c == total_cost` (a unit test enforces this).
 - **Output prompt switch**: `llm_service.py` defines `PROMPT_OUTPUT_BASIC` and `PROMPT_OUTPUT_STRUCTURED`; the `ACTIVE_OUTPUT_PROMPT` line picks one. The Session 2 live demo flips this constant on the fly.
 - **`thinking_budget` is Anthropic-only** — for OpenAI it is logged as a warning and ignored. The Anthropic wrapper auto-pads `max_tokens` so it stays above the budget.
-- **Logging** is `structlog`, configured in `lifespan` (`main.py`): JSON in `production`, console in dev. Use `structlog.get_logger()` rather than stdlib `logging`.
+- **Logging and observability** live in `app/observability.py`. `configure_logging()` runs at import time in `main.py` and once per process in `streamlit_app.py`: console in `development`, JSON lines in `staging`/`production` (`LOG_FORMAT` overrides), filtered by `LOG_LEVEL`. Use `structlog.get_logger()` rather than stdlib `logging`.
+- **One `llm_call` event per LLM call**, emitted by the wrapper for every path (primary, fallback, cache hit, override, error, cancelled stream), with `call_id`, `route`, `outcome`, model, tokens, `cost_usd`, `latency_ms`. Calls that reach a provider log `llm_call_started` first. Keep these field names stable: the Langfuse exporter and dashboards read them.
+- **Request context** is bound with `structlog.contextvars`: `RequestContextMiddleware` (pure ASGI, so it covers SSE bodies) sets `request_id` from or into `X-Request-ID`; Streamlit binds one per message. Code that moves work to a thread must copy the context (`asyncio.to_thread`, not `run_in_executor`).
+- **Exporters** are structlog processors enabled by `OBSERVABILITY_BACKENDS`: Langfuse (generation per call, trace per `request_id`, own `TracerProvider`, defaults to a self-hosted `http://localhost:3000`) and Logfire (`logfire.StructlogProcessor`, or OTLP without a token). Fields starting with `_` (`_input`, `_output`, only with `OBSERVABILITY_CAPTURE_CONTENT=true`) reach the exporters that run before `drop_private_fields` and never the rendered log.
 
 ## How to compare in live demos
 

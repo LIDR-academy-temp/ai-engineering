@@ -17,11 +17,17 @@ Design notes
 - The cache key includes the full system prompt and the generation knobs, so any
   Session 2 toggle (preprocessing, num_examples, ACTIVE_OUTPUT_PROMPT) implicitly
   invalidates the cache without manual flushing.
+- Every call logs one ``llm_call`` event, whether it was answered by the primary
+  model, the fallback, the cache or a per-request override, and whether it
+  succeeded, failed or was cancelled: model, tokens, cost, latency and outcome.
+  A call that reaches a provider logs ``llm_call_started`` first, with the same
+  ``call_id``. ``app/observability.py`` forwards these events to Langfuse/Logfire.
 """
 
 from __future__ import annotations
 
 import time
+import uuid
 from collections.abc import Generator
 from typing import Any
 
@@ -29,6 +35,7 @@ import litellm
 import structlog
 from litellm import Router
 
+from app.observability import LLM_CALL, LLM_CALL_STARTED
 from app.services.cache import EstimationCache
 
 log = structlog.get_logger()
@@ -94,12 +101,15 @@ class LLMWrapper:
         timeout: int,
         num_retries: int,
         cache: EstimationCache,
+        capture_content: bool = False,
     ):
         self.openai_api_key = openai_api_key
         self.anthropic_api_key = anthropic_api_key
         self.timeout = timeout
         self.num_retries = num_retries
         self.cache = cache
+        # Adds the transcription and the answer to the events, for the exporters only.
+        self.capture_content = capture_content
 
         usable = [m for m in (primary_model, fallback_model) if self._has_credentials(m)]
         if not usable:
@@ -131,16 +141,15 @@ class LLMWrapper:
         """Single LLM call with cache + (optional) fallback. Returns the legacy dict shape
         plus ``cache_hit`` and ``cost_usd`` fields.
         """
-        cache_key_model = model_override or self.primary_model
-        cache_key = EstimationCache.make_key(
-            system_prompt=system_prompt,
-            user_message=user_message,
-            model=cache_key_model,
-            max_tokens=max_tokens,
-            thinking_budget=thinking_budget,
+        call = self._new_call("blocking", model_override, max_tokens, user_message)
+        cache_key = self._cache_key(
+            system_prompt, user_message, model_override, max_tokens, thinking_budget
         )
+        t0 = time.perf_counter()
         cached = self.cache.get(cache_key)
         if cached:
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            self._log_cache_hit(call, cached, latency_ms)
             return {**cached, "cache_hit": True}
 
         messages = [
@@ -154,38 +163,18 @@ class LLMWrapper:
             model_override=model_override,
         )
 
-        log.info(
-            "llm_call_started",
-            mode="blocking",
-            model=model_override or self.primary_model,
-            has_thinking=thinking_budget is not None,
-        )
+        self._log_started(call, has_thinking=thinking_budget is not None)
         t0 = time.perf_counter()
         try:
             response = self._dispatch(model_override=model_override, **kwargs)
         except Exception as exc:
-            latency_ms = int((time.perf_counter() - t0) * 1000)
-            log.error(
-                "llm_call_failed",
-                error_type=type(exc).__name__,
-                error=str(exc),
-                latency_ms=latency_ms,
-            )
+            self._log_failed(call, exc, int((time.perf_counter() - t0) * 1000))
             raise
 
         latency_ms = int((time.perf_counter() - t0) * 1000)
         result = self._normalise_response(response, latency_ms=latency_ms)
-        log.info(
-            "llm_call_completed",
-            model=result["model"],
-            provider=result["provider"],
-            input_tokens=result["usage"]["input_tokens"],
-            output_tokens=result["usage"]["output_tokens"],
-            cost_usd=result["cost_usd"],
-            latency_ms=latency_ms,
-            finish_reason=result["finish_reason"],
-        )
-        self._store(cache_key, result)
+        stored = self._store(cache_key, result)
+        self._log_completed(call, result, self._route(model_override, response), stored)
         return {**result, "cache_hit": False}
 
     def complete_stream(
@@ -205,20 +194,14 @@ class LLMWrapper:
         stays consistent. Cache misses stream live and the full result is cached
         once the stream finishes.
         """
+        call = self._new_call("stream", model_override, max_tokens, user_message)
+        cache_key = self._cache_key(system_prompt, user_message, model_override, max_tokens, None)
         t0 = time.perf_counter()
-        cache_key_model = model_override or self.primary_model
-        cache_key = EstimationCache.make_key(
-            system_prompt=system_prompt,
-            user_message=user_message,
-            model=cache_key_model,
-            max_tokens=max_tokens,
-            thinking_budget=None,
-        )
         cached = self.cache.get(cache_key)
         if cached:
-            log.info("stream_cache_hit", chars=len(cached.get("estimation", "")))
             yield cached.get("estimation", "")
             latency_ms = int((time.perf_counter() - t0) * 1000)
+            self._log_cache_hit(call, cached, latency_ms)
             return {**cached, "latency_ms": latency_ms, "cache_hit": True}
 
         messages = [
@@ -233,16 +216,14 @@ class LLMWrapper:
             stream=True,
         )
 
-        log.info(
-            "llm_stream_started",
-            model=model_override or self.primary_model,
-        )
+        self._log_started(call, has_thinking=False)
         t0 = time.perf_counter()  # time only the call, as complete() does
         full_text: list[str] = []
         # Overwritten by what the chunks report: after a fallback the model differs.
         model = model_override or self.primary_model
         finish_reason = "stop"
         usage: Any = None
+        response: Any = None
         try:
             response = self._dispatch(model_override=model_override, **kwargs)
             for chunk in response:
@@ -253,14 +234,12 @@ class LLMWrapper:
                 if delta:
                     full_text.append(delta)
                     yield delta
+        except GeneratorExit:
+            # The consumer stopped reading (client disconnected, Streamlit rerun).
+            self._log_cancelled(call, int((time.perf_counter() - t0) * 1000), "".join(full_text))
+            raise
         except Exception as exc:
-            latency_ms = int((time.perf_counter() - t0) * 1000)
-            log.error(
-                "llm_stream_failed",
-                error_type=type(exc).__name__,
-                error=str(exc),
-                latency_ms=latency_ms,
-            )
+            self._log_failed(call, exc, int((time.perf_counter() - t0) * 1000))
             raise
 
         latency_ms = int((time.perf_counter() - t0) * 1000)
@@ -271,28 +250,139 @@ class LLMWrapper:
             usage=usage,
             latency_ms=latency_ms,
         )
+        stored = self._store(cache_key, result)
+        self._log_completed(call, result, self._route(model_override, response), stored)
+        return {**result, "cache_hit": False}
+
+    # ------------------------------------------------------------------
+    # Call events (one ``llm_call`` per call, see app/observability.py)
+    # ------------------------------------------------------------------
+
+    def _new_call(
+        self, mode: str, model_override: str | None, max_tokens: int, user_message: str
+    ) -> dict[str, Any]:
+        call: dict[str, Any] = {
+            "call_id": uuid.uuid4().hex[:16],
+            "mode": mode,
+            "requested_model": model_override or self.primary_model,
+            "max_tokens": max_tokens,
+        }
+        if self.capture_content:
+            call["_input"] = user_message
+        return call
+
+    def _log_started(self, call: dict[str, Any], *, has_thinking: bool) -> None:
+        log.info(LLM_CALL_STARTED, **call, has_thinking=has_thinking)
+
+    def _log_cache_hit(self, call: dict[str, Any], cached: dict[str, Any], latency_ms: int) -> None:
         log.info(
-            "llm_stream_completed",
+            LLM_CALL,
+            **call,
+            **self._content(cached.get("estimation", "")),
+            outcome="cache_hit",
+            route="cache",
+            model=cached.get("model"),
+            provider=cached.get("provider"),
+            fallback_used=False,
+            input_tokens=0,
+            output_tokens=0,
+            total_tokens=0,
+            cost_usd=0.0,
+            saved_cost_usd=cached.get("cost_usd", 0.0),
+            latency_ms=latency_ms,
+            finish_reason=cached.get("finish_reason"),
+        )
+
+    def _log_completed(
+        self, call: dict[str, Any], result: dict[str, Any], route: str, stored: bool
+    ) -> None:
+        log.info(
+            LLM_CALL,
+            **call,
+            **self._content(result["estimation"]),
+            outcome="success",
+            route=route,
             model=result["model"],
+            provider=result["provider"],
+            fallback_used=route == "fallback",
             input_tokens=result["usage"]["input_tokens"],
             output_tokens=result["usage"]["output_tokens"],
+            total_tokens=result["usage"]["total_tokens"],
             cost_usd=result["cost_usd"],
-            latency_ms=latency_ms,
+            latency_ms=result["latency_ms"],
             finish_reason=result["finish_reason"],
+            cache_stored=stored,
         )
-        self._store(cache_key, result)
-        return {**result, "cache_hit": False}
+
+    def _log_failed(self, call: dict[str, Any], exc: Exception, latency_ms: int) -> None:
+        log.error(
+            LLM_CALL,
+            **call,
+            outcome="error",
+            route="override" if call["requested_model"] != self.primary_model else "router",
+            fallback_used=None,  # unknown: the Router raises the last error it got
+            input_tokens=0,
+            output_tokens=0,
+            total_tokens=0,
+            cost_usd=0.0,
+            latency_ms=latency_ms,
+            error_type=type(exc).__name__,
+            error=str(exc)[:300],
+        )
+
+    def _log_cancelled(self, call: dict[str, Any], latency_ms: int, partial_text: str) -> None:
+        log.warning(
+            LLM_CALL,
+            **call,
+            **self._content(partial_text),
+            outcome="cancelled",
+            route="override" if call["requested_model"] != self.primary_model else "router",
+            input_tokens=0,
+            output_tokens=0,
+            total_tokens=0,
+            cost_usd=0.0,
+            latency_ms=latency_ms,
+            output_chars=len(partial_text),
+        )
+
+    def _content(self, text: str) -> dict[str, str]:
+        return {"_output": text} if self.capture_content else {}
+
+    def _route(self, model_override: str | None, response: Any) -> str:
+        """Which deployment answered: the Router records it in the hidden params."""
+        if model_override:
+            return "override"
+        hidden = getattr(response, "_hidden_params", None) or {}
+        deployed = hidden.get("litellm_model_name") if isinstance(hidden, dict) else None
+        if self.fallback_model and deployed == self.fallback_model:
+            return "fallback"
+        return "primary"
+
+    def _cache_key(
+        self,
+        system_prompt: str,
+        user_message: str,
+        model_override: str | None,
+        max_tokens: int,
+        thinking_budget: int | None,
+    ) -> str:
+        return EstimationCache.make_key(
+            system_prompt=system_prompt,
+            user_message=user_message,
+            model=model_override or self.primary_model,
+            max_tokens=max_tokens,
+            thinking_budget=thinking_budget,
+        )
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _store(self, cache_key: str, result: dict[str, Any]) -> None:
+    def _store(self, cache_key: str, result: dict[str, Any]) -> bool:
         """Cache complete answers only, so a bad one is not replayed until the TTL ends."""
         if result["finish_reason"] == "stop" and result["estimation"].strip():
-            self.cache.set(cache_key, result)
-        else:
-            log.info("cache_skipped", finish_reason=result["finish_reason"])
+            return self.cache.set(cache_key, result)
+        return False
 
     def _api_key_for(self, model: str) -> str | None:
         if _provider_from_model(model) == "anthropic":

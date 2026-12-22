@@ -26,4 +26,5 @@ def get_llm_wrapper() -> LLMWrapper:
         timeout=settings.LLM_TIMEOUT,
         num_retries=settings.LLM_RETRIES,
         cache=get_cache(),
+        capture_content=settings.OBSERVABILITY_CAPTURE_CONTENT,
     )

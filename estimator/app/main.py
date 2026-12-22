@@ -1,50 +1,40 @@
-import structlog
 from contextlib import asynccontextmanager
-
 from pathlib import Path
+
+import structlog
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from app.config import get_settings
+from app.observability import (
+    REQUEST_ID_HEADER,
+    RequestContextMiddleware,
+    configure_logging,
+    enabled_backends,
+    json_output,
+    shutdown_observability,
+)
 from app.routers import estimations
 
-
-def configure_logging() -> None:
-    """Set up structlog: JSON in production, human-readable in development."""
-    settings = get_settings()
-
-    if settings.APP_ENV == "production":
-        renderer = structlog.processors.JSONRenderer()
-    else:
-        renderer = structlog.dev.ConsoleRenderer()
-
-    structlog.configure(
-        processors=[
-            structlog.contextvars.merge_contextvars,
-            structlog.stdlib.add_log_level,
-            structlog.processors.TimeStamper(fmt="iso"),
-            structlog.processors.StackInfoRenderer(),
-            structlog.processors.format_exc_info,
-            renderer,
-        ],
-        wrapper_class=structlog.stdlib.BoundLogger,
-        context_class=dict,
-        logger_factory=structlog.PrintLoggerFactory(),
-        cache_logger_on_first_use=True,
-    )
+# At import time, so events logged before startup (e.g. by the wrapper) use it too.
+configure_logging()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application startup and shutdown lifecycle."""
-    configure_logging()
     log = structlog.get_logger()
     settings = get_settings()
-    log.info("application_started", environment=settings.APP_ENV)
+    log.info(
+        "application_started",
+        log_format="json" if json_output(settings) else "console",
+        observability_backends=sorted(enabled_backends(settings)),
+    )
     yield
     log.info("application_shutdown")
+    shutdown_observability()
 
 
 app = FastAPI(
@@ -62,7 +52,10 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=[REQUEST_ID_HEADER],
 )
+# Added last so it wraps everything: every event of a request carries its request_id.
+app.add_middleware(RequestContextMiddleware)
 
 app.include_router(estimations.router)
 

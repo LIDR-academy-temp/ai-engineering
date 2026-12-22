@@ -75,7 +75,62 @@ Para ejecutar la API y Redis en contenedores, usa `docker compose up --build` en
 
 La API no tiene autenticación: no la expongas en internet tal como está.
 
-## 6. Ejecutar los tests
+## 6. Ver los logs
+
+Cada llamada al LLM deja un evento `llm_call` en la terminal de la interfaz o de la API, con el modelo, los tokens, el coste, la latencia y el resultado (`success`, `cache_hit`, `error` o `cancelled`). El panel lateral muestra el `request_id` del último mensaje, para buscarlo en los logs.
+
+Para ver una línea JSON por evento, como en producción:
+
+```env
+LOG_FORMAT=json
+```
+
+En la API puedes enviar tu propio identificador, que se devuelve en la respuesta y aparece en todos sus eventos:
+
+```bash
+curl -N -X POST http://localhost:8000/api/v1/estimate/stream \
+  -H 'Content-Type: application/json' -H 'X-Request-ID: prueba-1' \
+  -d '{"transcription": "We need a small CRM with auth, contacts and roles. MVP six weeks."}'
+```
+
+## 7. Observabilidad (opcional)
+
+### Langfuse autoalojado con Docker
+
+1. Levanta Langfuse con su `docker compose` oficial, en otra carpeta:
+
+   ```bash
+   git clone https://github.com/langfuse/langfuse.git
+   cd langfuse
+   docker compose up -d
+   ```
+
+2. Abre <http://localhost:3000>, crea una cuenta, una organización y un proyecto, y copia sus claves.
+3. Añádelas al `.env` y reinicia la interfaz o la API:
+
+   ```env
+   OBSERVABILITY_BACKENDS=langfuse
+   LANGFUSE_PUBLIC_KEY=pk-lf-...
+   LANGFUSE_SECRET_KEY=sk-lf-...
+   LANGFUSE_HOST=http://localhost:3000
+   ```
+
+Cada estimación aparece como un trace con una generation: modelo, tokens, coste, latencia y si respondió el primario, el respaldo o la caché. Si la API corre con `docker compose up`, ya apunta a `http://host.docker.internal:3000`.
+
+Para usar Langfuse Cloud, cambia `LANGFUSE_HOST` por `https://cloud.langfuse.com`.
+
+### Logfire
+
+```env
+OBSERVABILITY_BACKENDS=logfire
+LOGFIRE_TOKEN=tu-token
+```
+
+Sin token, `OTEL_EXPORTER_OTLP_ENDPOINT` envía los mismos eventos a cualquier destino OTLP, como un colector OpenTelemetry propio. Puedes activar ambos: `OBSERVABILITY_BACKENDS=langfuse,logfire`.
+
+La transcripción y la estimación no se envían salvo que pongas `OBSERVABILITY_CAPTURE_CONTENT=true`.
+
+## 8. Ejecutar los tests
 
 ```bash
 uv run pytest
@@ -98,6 +153,7 @@ docker compose down
 | "The estimator is not configured" | Falta la clave en el `.env`, o no corresponde a los modelos elegidos |
 | "The estimation failed (AuthenticationError)" | La clave no es válida |
 | La misma transcripción no sale de la caché | Comprueba que Redis está en marcha (`docker compose ps`) y que `REDIS_URL` usa `localhost` |
+| No aparece nada en Langfuse | Revisa que `OBSERVABILITY_BACKENDS` incluye `langfuse`, las claves y `LANGFUSE_HOST`. Al arrancar se avisa en la terminal si falta algo |
 | `uv sync` falla con un error de certificado | Un antivirus o proxy inspecciona el tráfico HTTPS. Usa `uv sync --native-tls` |
 
 ## Evolución del proyecto
@@ -108,3 +164,4 @@ Una imagen por ejercicio. En verde, lo añadido o corregido; en blanco, lo que y
 2. [LiteLLM como capa de abstracción](02-litellm.png)
 3. [Caché exact match en Redis](03-cache-redis.png)
 4. [Streaming en el wrapper y endpoint SSE](04-streaming-sse.png)
+5. [Logging estructurado y observabilidad](05-observabilidad.png)
